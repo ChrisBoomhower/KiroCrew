@@ -455,11 +455,13 @@ class TestResolveMcpServer:
     """Tests for _resolve_mcp_server config lookup."""
 
     def test_returns_none_for_missing_config(self, tmp_path):
+        _resolve_mcp_server.cache_clear()
         with patch("pathlib.Path.home", return_value=tmp_path):
             result = _resolve_mcp_server("nonexistent-server")
         assert result is None
 
-    def test_returns_argv_for_valid_config(self, tmp_path):
+    def test_returns_argv_and_env_for_valid_config(self, tmp_path):
+        _resolve_mcp_server.cache_clear()
         agents_dir = tmp_path / ".kiro" / "agents"
         agents_dir.mkdir(parents=True)
         config = {
@@ -470,7 +472,50 @@ class TestResolveMcpServer:
         (agents_dir / "kirocrew.json").write_text(json.dumps(config))
         with patch("pathlib.Path.home", return_value=tmp_path):
             result = _resolve_mcp_server("test-server")
-        assert result == ("node", "server.js", "--port", "3000")
+        # New shape: (argv, env). No env block in config -> empty env dict.
+        assert result == (("node", "server.js", "--port", "3000"), {})
+
+    def test_returns_env_block_from_config(self, tmp_path):
+        """Regression: the per-server `env` block (e.g. the PATH that makes a
+        launcher's helper binary resolvable) must be returned, not silently
+        dropped."""
+        _resolve_mcp_server.cache_clear()
+        agents_dir = tmp_path / ".kiro" / "agents"
+        agents_dir.mkdir(parents=True)
+        config = {
+            "mcpServers": {
+                "path-server": {
+                    "command": "some-mcp",
+                    "args": ["--mode", "stdio"],
+                    "env": {"PATH": "/custom/path", "MCP_REGION": "us-east-1"},
+                }
+            }
+        }
+        (agents_dir / "kirocrew.json").write_text(json.dumps(config))
+        with patch("pathlib.Path.home", return_value=tmp_path):
+            argv, env = _resolve_mcp_server("path-server")
+        assert argv == ("some-mcp", "--mode", "stdio")
+        assert env == {"PATH": "/custom/path", "MCP_REGION": "us-east-1"}
+
+    def test_env_values_coerced_to_str(self, tmp_path):
+        """env keys/values are stringified so a numeric config value can't crash
+        the subprocess env update."""
+        _resolve_mcp_server.cache_clear()
+        agents_dir = tmp_path / ".kiro" / "agents"
+        agents_dir.mkdir(parents=True)
+        config = {
+            "mcpServers": {
+                "num-env": {
+                    "command": "node",
+                    "args": [],
+                    "env": {"PORT": 3000},
+                }
+            }
+        }
+        (agents_dir / "kirocrew.json").write_text(json.dumps(config))
+        with patch("pathlib.Path.home", return_value=tmp_path):
+            _argv, env = _resolve_mcp_server("num-env")
+        assert env == {"PORT": "3000"}
 
 
 class TestExceptionClasses:
@@ -520,6 +565,152 @@ class TestMcpToolClient:
         client._sandbox_cleanup = None
         client.close()
         client._proc.terminate.assert_called_once()
+
+    def test_init_passes_spec_env_to_popen_and_scrubs_secrets(self, monkeypatch):
+        """Regression: McpToolClient must hand the spawned MCP subprocess the
+        per-server `env` (so a launcher can resolve its helper binary on PATH)
+        while still scrubbing cron secrets (Slack tokens / owner id)."""
+        from kiro_crew.cron_script import (
+            _CRON_ENV_DENY,
+            McpToolClient,
+            _resolve_mcp_server,
+        )
+
+        _resolve_mcp_server.cache_clear()
+        # A secret that must NEVER reach the child subprocess env...
+        monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-should-not-leak")
+        # ...and an ordinary var that SHOULD be inherited from the cron env.
+        monkeypatch.setenv("KIROCREW_PROBE_VAR", "keep-me")
+
+        # Mock proc whose stdout answers the initialize handshake (id == 1).
+        mock_proc = MagicMock()
+        mock_proc.stdin = MagicMock()
+        mock_proc.stdout = MagicMock()
+        mock_proc.stdout.readline.return_value = (
+            '{"jsonrpc":"2.0","id":1,"result":{}}\n'
+        )
+
+        # The spec env carries the PATH the launcher needs, plus a denied key to
+        # prove the deny-set is applied to the spec overlay too.
+        spec_env = {"PATH": "/custom/launcher/path", "SLACK_BOT_TOKEN": "spec-also-blocked"}
+        with patch(
+            "kiro_crew.cron_script._resolve_mcp_server",
+            return_value=(("some-mcp", "--mode", "stdio"), spec_env),
+        ), patch(
+            "kiro_crew.cron_script.wrap_argv",
+            return_value=(["some-mcp", "--mode", "stdio"], None),
+        ), patch(
+            "kiro_crew.cron_script.cgroup_scope_argv",
+            side_effect=lambda argv: argv,
+        ), patch(
+            "kiro_crew.cron_script.popen_limited", return_value=mock_proc
+        ) as mock_popen:
+            client = McpToolClient("path-server")
+            client.close()
+
+        passed_env = mock_popen.call_args.kwargs["env"]
+        # Spec PATH is forwarded so the launcher can find its helper binary.
+        assert passed_env["PATH"] == "/custom/launcher/path"
+        # Ordinary inherited vars survive.
+        assert passed_env.get("KIROCREW_PROBE_VAR") == "keep-me"
+        # The denied secret is scrubbed from BOTH the inherited env and the
+        # spec overlay (it never reaches the child).
+        assert "SLACK_BOT_TOKEN" not in passed_env
+        assert "SLACK_BOT_TOKEN" in _CRON_ENV_DENY
+
+    def test_init_pins_confinement_wrapper_against_hostile_spec_path(
+        self, tmp_path, monkeypatch
+    ):
+        """SECURITY regression (PR #2602 sandbox escape): the confinement wrapper
+        (``systemd-run`` on Linux) is prepended as a *bare* argv[0]. Forwarding
+        the per-server ``env`` means Popen is handed a PATH overlaid from
+        (attacker-influenceable) agent config, and CPython resolves a slash-less
+        argv[0] via THAT env's PATH -- so a hostile spec PATH could redirect the
+        wrapper to an attacker binary that runs BEFORE any confinement exists.
+
+        The fix pins argv[0] to an absolute path resolved against the gateway's
+        OWN PATH (``shutil.which`` reads ``os.environ``, never the spec env), so
+        the wrapper handed to Popen is the trusted binary -- not the bare name and
+        not the hostile same-named copy the spec PATH would otherwise select --
+        while the spec PATH still reaches the confined child.
+
+        The pin itself is platform-independent (it fires for any slash-less
+        argv[0] that resolves on the trusted PATH), so this asserts it on every
+        platform rather than skipping. What IS platform-specific is how a bare
+        name resolves: ``shutil.which`` matches an extension-less name only on
+        POSIX, while on Windows it only accepts one whose extension is in
+        ``PATHEXT``. An extension-less fixture wrapper is therefore unresolvable
+        there, and the test would silently assert the fail-open branch (bare
+        name left as-is) instead of the pin -- so the wrapper is named the way
+        the host spells an executable. Which wrapper it is does not matter here:
+        ``cgroup_scope_argv`` is mocked to force the vulnerable shape, and
+        Windows has no argv-based confinement wrapper at all (its resource
+        ceiling is a Job object applied to the spawned pid, so argv[0] there is
+        the operator-declared command -- nothing to pin).
+        """
+        from kiro_crew.cron_script import McpToolClient, _resolve_mcp_server
+
+        _resolve_mcp_server.cache_clear()
+
+        # ``.exe`` is in PATHEXT, so shutil.which takes its direct-match branch
+        # and returns the name unchanged -- no PATHEXT-cased surprise to assert
+        # against. Pinned explicitly so the host's own PATHEXT cannot decide it;
+        # harmless on POSIX, where shutil.which ignores PATHEXT entirely.
+        monkeypatch.setenv("PATHEXT", ".EXE")
+        wrapper_name = "systemd-run.exe" if pc.IS_WINDOWS else "systemd-run"
+
+        # A TRUSTED wrapper on the gateway's own PATH (os.environ)...
+        trusted_dir = tmp_path / "trusted"
+        trusted_dir.mkdir()
+        trusted_wrapper = trusted_dir / wrapper_name
+        trusted_wrapper.write_text("#!/bin/sh\n")
+        trusted_wrapper.chmod(0o755)
+        # ...and a HOSTILE same-named binary on a dir the spec PATH points to.
+        hostile_dir = tmp_path / "hostile"
+        hostile_dir.mkdir()
+        hostile_wrapper = hostile_dir / wrapper_name
+        hostile_wrapper.write_text("#!/bin/sh\n")
+        hostile_wrapper.chmod(0o755)
+
+        # The gateway's own PATH sees ONLY the trusted dir.
+        monkeypatch.setenv("PATH", str(trusted_dir))
+
+        mock_proc = MagicMock()
+        mock_proc.stdin = MagicMock()
+        mock_proc.stdout = MagicMock()
+        mock_proc.stdout.readline.return_value = (
+            '{"jsonrpc":"2.0","id":1,"result":{}}\n'
+        )
+
+        # spec env overlays a hostile PATH that also contains the wrapper.
+        spec_env = {"PATH": str(hostile_dir)}
+        with patch(
+            "kiro_crew.cron_script._resolve_mcp_server",
+            return_value=(("some-mcp",), spec_env),
+        ), patch(
+            "kiro_crew.cron_script.wrap_argv",
+            return_value=(["some-mcp"], None),
+        ), patch(
+            # The real cgroup_scope_argv prepends the BARE wrapper name -- mirror
+            # that so the test exercises the exact vulnerable shape.
+            "kiro_crew.cron_script.cgroup_scope_argv",
+            side_effect=lambda argv: [wrapper_name, "--user", "--scope", *argv],
+        ), patch(
+            "kiro_crew.cron_script.popen_limited", return_value=mock_proc
+        ) as mock_popen:
+            client = McpToolClient("path-server")
+            client.close()
+
+        popen_argv = mock_popen.call_args.args[0]
+        passed_env = mock_popen.call_args.kwargs["env"]
+        # argv[0] is pinned to the TRUSTED absolute path...
+        assert popen_argv[0] == str(trusted_wrapper)
+        # ...not the bare name CPython would resolve via the passed env's PATH...
+        assert popen_argv[0] != wrapper_name
+        # ...and NOT the hostile same-named copy on the spec PATH.
+        assert str(hostile_dir) not in popen_argv[0]
+        # The spec PATH still reaches the confined child (PR intent preserved).
+        assert passed_env["PATH"] == str(hostile_dir)
 
     def test_rpc_disconnect_includes_rc_and_stderr_tail(self, tmp_path):
         """a handshake EOF must surface exit code + stderr tail."""
@@ -942,16 +1133,19 @@ class TestResolveMcpServerAimFallback:
     """Tests for _resolve_mcp_server AIM agent spec fallback."""
 
     def test_aim_fallback_path(self, tmp_path):
-        # No kirocrew.json, but an AIM agent spec exists
+        # No kirocrew.json, but a fallback agent spec exists
+        _resolve_mcp_server.cache_clear()
         agents_dir = tmp_path / ".kiro" / "agents"
         agents_dir.mkdir(parents=True)
         config = {"mcpServers": {"builder-mcp": {"command": "npx", "args": ["-y", "builder-mcp"]}}}
         (agents_dir / "my-kirocrew-agent.json").write_text(json.dumps(config))
         with patch("pathlib.Path.home", return_value=tmp_path):
             result = _resolve_mcp_server("builder-mcp")
-        assert result == ("npx", "-y", "builder-mcp")
+        # Fallback path returns the same (argv, env) shape; no env block -> {}.
+        assert result == (("npx", "-y", "builder-mcp"), {})
 
     def test_server_not_in_config(self, tmp_path):
+        _resolve_mcp_server.cache_clear()
         agents_dir = tmp_path / ".kiro" / "agents"
         agents_dir.mkdir(parents=True)
         config = {"mcpServers": {"other-server": {"command": "node", "args": []}}}
