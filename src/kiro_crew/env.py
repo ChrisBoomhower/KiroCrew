@@ -871,13 +871,23 @@ def mcp_search_path(env_path: str) -> str:
 #
 # * ``LD_*`` / ``DYLD_*`` are dynamic-loader channels honoured by every
 #   ELF/Mach-O binary in the spawn chain, the sandbox wrapper included.
-# * ``PYTHON*`` matters because Kiro Crew's Linux sandbox launcher IS a Python
-#   process: ``sandbox._python_launcher_argv`` returns
-#   ``[sys.executable, <generated script>, *argv]`` (sandbox.py), and that
-#   interpreter starts with the env we hand ``Popen``. A declared
+# * The listed ``PYTHON*`` keys matter because Kiro Crew's Linux sandbox launcher
+#   IS a Python process: ``sandbox.namespace_argv`` returns
+#   ``[sys.executable, "-I", "-S", <generated script>, *argv]`` (sandbox.py), and
+#   that interpreter starts with the env we hand ``Popen``. A declared
 #   ``PYTHONPATH`` carrying ``sitecustomize.py`` — or a shadowing ``os.py`` —
-#   is imported at interpreter startup, i.e. before ``unshare`` and before the
-#   target is exec'd. ``PYTHONSTARTUP``/``PYTHONHOME`` are the same channel.
+#   would be imported at interpreter startup, i.e. before ``unshare`` and before
+#   the target is exec'd. ``PYTHONSTARTUP``/``PYTHONHOME`` are the same channel.
+#   ``PYTHONUSERBASE`` is too: it relocates user-site, whose ``.pth`` files are
+#   EXECUTED during startup.
+#
+# NOTE this list is a prefix set, not the glob ``PYTHON*`` — do not describe it as
+# such. It does not cover ``HOME``, which also derives the user-site path when
+# ``PYTHONUSERBASE`` is unset, and stripping ``HOME`` from a spec overlay would
+# break servers that legitimately need it. The launcher's ``-I -S`` is what
+# actually closes that class (site processing never happens, so no ``.pth`` runs
+# whatever the paths point at); these prefixes are defense in depth for it and the
+# primary control for any future launcher that forgets those flags.
 #
 # Prefix-matched, case-insensitively (Windows env is case-insensitive).
 #
@@ -896,6 +906,7 @@ _SPEC_ENV_DENIED_PREFIXES: tuple[str, ...] = (
     "PYTHONPATH",
     "PYTHONHOME",
     "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
 )
 
 

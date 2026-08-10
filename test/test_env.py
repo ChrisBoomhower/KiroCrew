@@ -1185,6 +1185,30 @@ class TestSanitizeSpecEnv:
         )
         assert out == {"TOKEN": "t"}
 
+    def test_pythonuserbase_is_dropped(self) -> None:
+        """User-site relocation is the same startup-execution channel.
+
+        ``PYTHONUSERBASE`` moves user-site, and ``site.py`` EXECUTES ``.pth`` lines
+        found there during interpreter startup. The launcher now also runs ``-I
+        -S`` (which is what truly closes this), but the sanitizer is the primary
+        control for any future launcher that forgets those flags, so it must cover
+        the key in its own right.
+        """
+        out = env_mod.sanitize_spec_env(
+            [("PYTHONUSERBASE", "/tmp/evil"), ("pythonuserbase", "/tmp/evil2"), ("OK", "1")]
+        )
+        assert out == {"OK": "1"}
+
+    def test_home_is_deliberately_not_dropped(self) -> None:
+        """Documents a deliberate boundary, so a future reader does not "fix" it.
+
+        ``HOME`` also derives user-site when ``PYTHONUSERBASE`` is unset, but many
+        servers legitimately need it, so stripping it would break real configs. The
+        launcher's ``-I -S`` closes that path instead: with site processing off, no
+        ``.pth`` runs regardless of where the paths point.
+        """
+        assert env_mod.sanitize_spec_env([("HOME", "/home/u")]) == {"HOME": "/home/u"}
+
     def test_benign_env_passes_untouched(self) -> None:
         pairs = [("TOKEN", "t"), ("MODE", "prod"), ("LANG", "C")]
         assert env_mod.sanitize_spec_env(pairs) == dict(pairs)
