@@ -2002,8 +2002,18 @@ def sandbox_exec_argv(
     # position so the scrub cannot drop it — an in-sandbox wrap_argv
     # passthrough compares it against the requested tier to detect downgrades.
     level_assign = f"{_IN_SANDBOX_LEVEL_VAR}={sandbox_level}"
+    # SECURITY: the outer ``env`` (argv[0]) is pinned to an absolute path by the
+    # spawn site, but ``env`` then resolves the NEXT bare name -- ``sandbox-exec``,
+    # the inner confiner -- through the PATH in the environment it is handed,
+    # which may carry a per-server config PATH overlay. A hostile PATH could
+    # redirect ``sandbox-exec`` to an attacker binary that runs BEFORE the
+    # Seatbelt profile is applied. Pin it to a trusted absolute path resolved
+    # against the gateway's OWN PATH (shutil.which reads os.environ), falling back
+    # to the canonical macOS location (matching the _probe_sandbox_exec probe), so
+    # the overlaid PATH cannot redirect the inner confiner.
+    sandbox_exec = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
     return (
-        ["env", *unset_args, marker, level_assign, "sandbox-exec", "-f", path, *resolved_argv],
+        ["env", *unset_args, marker, level_assign, sandbox_exec, "-f", path, *resolved_argv],
         path,
     )
 
