@@ -2210,6 +2210,12 @@ class GatewayOrchestrator:
                             logger.debug("SEL logging failed in cron script ok path", exc_info=True)
                         return "ok"
                     elif status == "skip":
+                        # A completed Skip is a successful run that chose no-op.
+                        # Long-lived pollers end EVERY tick with Skip, so without
+                        # this reset consecutive_failures becomes a lifetime
+                        # counter and rare isolated timeouts eventually trip the
+                        # 5-strike auto-pause on a healthy job.
+                        job.record_success()
                         try:
                             sel().log_tool_invocation(
                                 session_key=f"cron:{job.id}",

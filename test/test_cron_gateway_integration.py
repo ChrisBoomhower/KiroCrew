@@ -143,6 +143,37 @@ class TestScriptExecution:
         assert result is None
 
     @pytest.mark.asyncio
+    async def test_skip_resets_consecutive_failures(self):
+        # A completed Skip is a successful run that chose no-op. Long-lived
+        # pollers end EVERY tick with Skip, so without a reset the counter
+        # accumulates isolated failures for the job's lifetime and the
+        # 5-strike breaker eventually trips on a healthy job.
+        gw = _make_gw()
+        job = _make_script_job()
+        job.consecutive_failures = 3
+        result, _ = await _run_script_callback(gw, job, {"status": "skip"})
+        assert result is None
+        assert job.consecutive_failures == 0
+
+    @pytest.mark.asyncio
+    async def test_skip_lifts_auto_pause_but_not_user_pause(self):
+        # A completed Skip clears the auto_paused reason (mirrors ok/done/
+        # report). record_success never forces enabled=True, so a user pause
+        # survives the recovery.
+        gw = _make_gw()
+        job = _make_script_job()
+        job.consecutive_failures = 5
+        job.auto_paused = True
+        job.user_paused = True
+        job.enabled = False
+        result, _ = await _run_script_callback(gw, job, {"status": "skip"})
+        assert result is None
+        assert job.consecutive_failures == 0
+        assert job.auto_paused is False
+        assert job.user_paused is True
+        assert job.enabled is False
+
+    @pytest.mark.asyncio
     async def test_done_removes_job(self):
         gw = _make_gw()
         job = _make_script_job()
