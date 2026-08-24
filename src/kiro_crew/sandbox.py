@@ -2003,6 +2003,28 @@ def _ensure_run_dir() -> str:
     return run_dir
 
 
+# Interpreter flags the namespace launcher is started with. See
+# :func:`namespace_argv` for why they are a security control rather than a tidy-up.
+_LAUNCHER_INTERPRETER_FLAGS: tuple[str, ...] = ("-I", "-S")
+
+
+def _launcher_script_from_argv(wrapped: list[str]) -> str:
+    """The launcher script inside a :func:`namespace_argv` result.
+
+    ``wrap_argv`` hands this back for the caller to unlink, and it used to read
+    ``wrapped[1]``. Adding an interpreter flag made that ``"-I"``: the caller's
+    unlink failed and the real launcher script leaked into the run directory on
+    every spawn. A hardcoded index after the flags would fix today's shape and
+    break the same way on the next one, so the flags are SKIPPED by name instead
+    — which also keeps the function total for a caller (or test double) whose
+    launcher argv carries no flags at all.
+    """
+    index = 1
+    while index < len(wrapped) - 1 and wrapped[index] in _LAUNCHER_INTERPRETER_FLAGS:
+        index += 1
+    return wrapped[index]
+
+
 def namespace_argv(
     argv: list[str],
     sandbox_level: str = "strict",
@@ -2035,7 +2057,34 @@ def namespace_argv(
     os.close(fd)
     platform_compat.chmod_safe(path, 0o700)
 
-    return [sys.executable, path, *resolved_argv]
+    # SECURITY: ``-I -S`` isolates the LAUNCHER's own interpreter startup, the
+    # window between exec and the fork/unshare below. Callers hand ``Popen`` an
+    # environment that can carry config-declared keys (``McpToolClient`` overlays
+    # a server's ``env`` block), and CPython acts on several of those BEFORE the
+    # first line of the script runs:
+    #
+    #   * ``PYTHONUSERBASE`` -- or ``HOME``, when it is unset -- selects the user
+    #     site directory, and ``site.py`` both EXECUTES ``import``-prefixed lines
+    #     in any ``.pth`` file there and imports ``usercustomize``;
+    #   * ``PYTHONPATH``/``PYTHONHOME``/``PYTHONSTARTUP`` steer the import path.
+    #
+    # ``sanitize_spec_env`` refuses the ``PYTHON*`` family on the spec-overlay
+    # side, but it deliberately does NOT refuse ``HOME``: an MCP server
+    # legitimately needs one, so that vector cannot be closed by dropping keys
+    # and has to be closed here instead. Isolating the launcher makes the
+    # question moot for every key at once rather than enumerating them.
+    #
+    # ``-S`` is safe because the generated script imports stdlib only (``ctypes``,
+    # ``os``, ``stat``, ``tempfile``); ``-I`` implies ``-E -s`` and drops the
+    # script directory from ``sys.path``, which is the same hardening the script's
+    # own ``sys.path[:]`` filter performs -- that filter cannot help here because
+    # ``site.py`` has already run by the time it executes, so it stays as the
+    # in-script half of the same defence. Same spelling as the namespace probe
+    # (``_probe_unshare``) and the spawn shim, which already start ``-I -S``.
+    #
+    # Nothing propagates to the sandboxed target: the launcher ``execvp``s it
+    # after confinement, so the child still receives the full environment.
+    return [sys.executable, *_LAUNCHER_INTERPRETER_FLAGS, path, *resolved_argv]
 
 
 # ── Backend: macOS sandbox-exec ──
@@ -2180,6 +2229,35 @@ def kiro_internal_sandbox_enabled() -> bool:
         return False
 
 
+def trusted_env_binary() -> str | None:
+    """Absolute path to the ``env`` binary, or None when none can be trusted.
+
+    Every ``env -u …`` prefix this module prepends resolves through here. ``env``
+    is prepended by KIRO CREW, not requested by the operator, and it runs FIRST of
+    all — before the Seatbelt profile is applied and before kiro-cli's internal
+    sandbox initializes. A slash-less ``"env"`` in that position is resolved by
+    CPython through the PATH of the environment handed to ``Popen``
+    (``os.get_exec_path``), and that environment can carry a config-declared PATH
+    (``McpToolClient`` overlays a server's ``env`` block). A planted ``env`` on
+    such a PATH therefore executes with the full pre-confinement environment,
+    including the credentials the ``-u`` flags exist to withhold.
+
+    Resolution goes through ``platform_compat.trusted_system_bin``, which scans
+    fixed system directories and ignores ``PATH`` entirely, rather than
+    ``shutil.which``: a gateway's own PATH can legitimately lead with
+    agent-writable directories, so resolving through it would leave the hole
+    half-open. It is also the single spelling of "trusted ``env``" in this module
+    — the previous ``("/usr/bin/env", "/bin/env")`` tuple missed NixOS's
+    ``/run/current-system/sw/bin`` that ``trusted_system_bin`` already covers.
+
+    ``None`` means "do not prepend ``env`` at all". Callers keep the unprefixed
+    argv and warn; they must not fall back to a bare name, and they must not fail
+    closed either — an unresolvable ``env`` costs one env scrub, while refusing
+    the spawn bricks every MCP call on that host.
+    """
+    return platform_compat.trusted_system_bin("env")
+
+
 def _spawns_kiro_cli(argv: list[str]) -> bool:
     """True when *argv* launches kiro-cli (by basename, the same convention
     as ``_resolve_kiro_bin``).
@@ -2265,7 +2343,29 @@ def _delegate_to_kiro_internal_sandbox(
         )
     unset_args = _sandbox_env_unset_args(sandbox_level, strip_python_env)
     if unset_args:
-        return ["env", *unset_args, *argv], None
+        # SECURITY: pin the ``env`` we prepend. On this path kiro-cli's internal
+        # sandbox is the confining layer, so ``env`` runs BEFORE any confinement
+        # exists — and the caller's environment may carry a config-declared PATH
+        # (``McpToolClient``), which is what CPython resolves a slash-less argv[0]
+        # through. A bare ``"env"`` here was redirectable to an attacker binary
+        # holding the credentials these very ``-u`` flags withhold.
+        env_bin = trusted_env_binary()
+        if env_bin is not None:
+            return [env_bin, *unset_args, *argv], None
+        logger.warning(
+            "SECURITY: no trusted env binary — the delegated spawn's env scrub "
+            "cannot be applied; spawning without it rather than prepending a "
+            "PATH-resolvable bare name"
+        )
+    # argv[0] is left exactly as the OPERATOR declared it (``kiro-cli``), so it
+    # still resolves through the config-supplied PATH. That is the boundary this
+    # module holds: a wrapper KIRO CREW prepends is pinned, because the operator
+    # never named it; the command the operator DID name stays PATH-resolved,
+    # because selecting it through a declared PATH is the feature. The two are not
+    # comparable privileges — ``command`` and ``env`` come from the same config
+    # file, so anyone who can set ``env.PATH`` can already write ``command``
+    # outright, and pinning it would instead silently run a different binary than
+    # the operator's own PATH selects.
     return list(argv), None
 
 
@@ -2315,8 +2415,22 @@ def sandbox_exec_argv(
     # position so the scrub cannot drop it — an in-sandbox wrap_argv
     # passthrough compares it against the requested tier to detect downgrades.
     level_assign = f"{_IN_SANDBOX_LEVEL_VAR}={sandbox_level}"
+    # SECURITY: BOTH wrappers this function prepends are pinned here, at the layer
+    # that prepends them, so no spawn site has to remember to re-pin (the caller's
+    # ``env`` may carry a config-declared PATH, and CPython resolves a slash-less
+    # argv[0] through THAT PATH via os.get_exec_path):
+    #   * the outer ``env`` (argv[0]), which runs first of all;
+    #   * the inner ``sandbox-exec``, which ``env`` itself resolves through the
+    #     PATH in the environment it is handed -- BEFORE the Seatbelt profile is
+    #     applied, so a hostile PATH there is a pre-confinement escape.
+    # Resolution ignores PATH entirely (see :func:`trusted_env_binary`). Both fall
+    # back to their canonical macOS locations, matching the _probe_sandbox_exec
+    # probe, so a host with an unusual layout still gets an absolute path rather
+    # than a redirectable bare name.
+    outer_env = trusted_env_binary() or "/usr/bin/env"
+    sandbox_exec = platform_compat.trusted_system_bin("sandbox-exec") or "/usr/bin/sandbox-exec"
     return (
-        ["env", *unset_args, marker, level_assign, "sandbox-exec", "-f", path, *resolved_argv],
+        [outer_env, *unset_args, marker, level_assign, sandbox_exec, "-f", path, *resolved_argv],
         path,
     )
 
@@ -3348,7 +3462,18 @@ def wrap_argv(
                 )
             unset_args = _sandbox_env_unset_args("standard", strip_python_env)
             if unset_args:
-                return ["env", *unset_args, *argv], None
+                # SECURITY: same pin, same reason as
+                # _delegate_to_kiro_internal_sandbox — this is its mode="off"
+                # sibling and the bare ``"env"`` was redirectable through a
+                # config-declared PATH before any confinement existed.
+                env_bin = trusted_env_binary()
+                if env_bin is not None:
+                    return [env_bin, *unset_args, *argv], None
+                logger.warning(
+                    "SECURITY: no trusted env binary — the mode=off delegated "
+                    "spawn's env scrub cannot be applied; spawning without it "
+                    "rather than prepending a PATH-resolvable bare name"
+                )
             return list(argv), None
         # Fix #3: Make the degradation loud — both layers are inactive.
         _warn_mode_off_unconfined(argv, kiro_spawn_off)
@@ -3479,10 +3604,9 @@ def wrap_argv(
                 if env_prefix is not None:
                     return [*env_prefix, *argv], None
                 logger.warning(
-                    "SECURITY: no trusted env binary (%s) — the requested "
-                    "tier's env scrub cannot be applied to this passthrough; "
-                    "spawning without it",
-                    ", ".join(_ENV_BINARY_CANDIDATES),
+                    "SECURITY: no trusted env binary — the requested tier's env "
+                    "scrub cannot be applied to this passthrough; spawning "
+                    "without it (trusted_system_bin logs the directories searched)"
                 )
         return argv, None
     if _inside_kirocrew_sandbox():
@@ -3542,8 +3666,8 @@ def wrap_argv(
                 sandbox_level,
                 strip_python_env=strip_python_env,
             )
-        # The launcher script is argv[1] — caller should clean it up
-        return wrapped, wrapped[1]
+        # The launcher script sits after the interpreter flags — caller unlinks it.
+        return wrapped, _launcher_script_from_argv(wrapped)
     if backend == "sandbox-exec":
         if extra_hidden_dirs or extra_visible_dirs:
             return sandbox_exec_argv(
@@ -4455,11 +4579,34 @@ def cgroup_scope_argv(argv: list[str]) -> list[str]:
     On a host without cgroup v2 delegation (older Linux, no systemd user
     session, macOS), returns *argv* unchanged and logs a one-time loud SECURITY
     warning — the RLIMIT_NOFILE preexec still applies, but the fork-bomb/memory
-    DoS ceiling is NOT enforced there.
+    DoS ceiling is NOT enforced there. The same degradation applies when
+    ``systemd-run`` resolves outside the trusted system directories: prepending
+    an unpinned wrapper name would trade a DoS ceiling for an exec-hijack
+    channel, which is the worse of the two.
+
+    The returned wrapper is an ABSOLUTE path, so callers may hand the result to
+    a spawn whose ``env`` carries a config-declared PATH without that PATH being
+    able to redirect argv[0].
     """
     available, reason = _probe_cgroup_scope()
     if not available:
         _warn_cgroup_unavailable(reason)
+        return argv
+    # SECURITY: the wrapper this function prepends becomes argv[0], and a caller
+    # that hands the result to a spawn with a config-influenced ``env`` has
+    # CPython resolve a slash-less argv[0] through THAT env's PATH
+    # (os.get_exec_path) -- so a bare name here is an exec-hijack channel that
+    # runs BEFORE ``--scope`` establishes confinement. Pin it at the layer that
+    # prepends it, so every caller inherits the protection rather than each
+    # spawn site remembering to re-pin (the same reason ``sandbox_exec_argv``
+    # pins its own wrappers). ``trusted_system_bin`` ignores PATH entirely: a
+    # gateway's PATH can legitimately lead with agent-writable directories, so
+    # resolving through it would leave the hole half-open. An unresolvable
+    # wrapper degrades exactly like a missing cgroup backend -- no ceiling, loud
+    # warning -- rather than emitting an unpinned name.
+    systemd_run = platform_compat.trusted_system_bin("systemd-run")
+    if not systemd_run:
+        _warn_cgroup_unavailable("systemd-run is not in a trusted system directory")
         return argv
     # Reconcile the slice-level aggregate ceiling off-thread: this call site
     # runs on the gateway event loop during agent spawn, and reconciliation
@@ -4482,7 +4629,7 @@ def cgroup_scope_argv(argv: list[str]) -> list[str]:
         if max_cpu_percent > 0:
             props += ["-p", f"CPUQuota={max_cpu_percent}%"]
     return [
-        "systemd-run",
+        systemd_run,
         "--user",
         "--scope",
         "-q",
@@ -4792,9 +4939,6 @@ def check_agents_slice_pressure() -> str | None:
 # and then dropped again inside the scope (see :func:`_unset_env_argv`) instead
 # of being added to any caller's env allowlist.
 _CGROUP_SCOPE_BUS_ENV_KEYS = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
-# Absolute paths only: the shim that drops the locators again must not be
-# resolvable through a caller- or agent-influenced PATH.
-_ENV_BINARY_CANDIDATES = ("/usr/bin/env", "/bin/env")
 
 
 def _unset_env_argv(keys: tuple[str, ...]) -> list[str] | None:
@@ -4807,12 +4951,12 @@ def _unset_env_argv(keys: tuple[str, ...]) -> list[str] | None:
     Returns None when no ``env`` binary exists at a trusted absolute path, which
     callers must treat as "do not forward the bus locators at all".
     """
-    for candidate in _ENV_BINARY_CANDIDATES:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            argv = [candidate]
-            for key in keys:
-                argv += ["-u", key]
-            return argv
+    candidate = trusted_env_binary()
+    if candidate is not None:
+        argv = [candidate]
+        for key in keys:
+            argv += ["-u", key]
+        return argv
     return None
 
 

@@ -80,7 +80,9 @@ class TestLauncherExportsLevel:
         monkeypatch.setattr(sandbox_mod, "_ensure_run_dir", lambda: str(tmp_path))
         wrapped, profile = sandbox_exec_argv(["echo", "hi"], level)
         try:
-            assert wrapped[0] == "env"
+            # Absolute: the wrapper is pinned where it is prepended, so a
+            # config-declared PATH in a caller's env= cannot redirect argv[0].
+            assert os.path.basename(wrapped[0]) == "env"
             assert f"KIROCREW_SANDBOX_LEVEL={level}" in wrapped
             # Positioned after every -u flag so the scrub cannot drop it —
             # same non-droppable placement as the ACTIVE marker.
@@ -120,7 +122,8 @@ class TestPassthroughTierComparison:
         # in-sandbox callers that legitimately request a stricter tier), but
         # the stricter tier's env scrub is prefixed — through an ABSOLUTE
         # trusted env path, never a PATH lookup this environment controls.
-        assert result[0] in sandbox_mod._ENV_BINARY_CANDIDATES
+        assert result[0] == sandbox_mod.trusted_env_binary()
+        assert os.path.isabs(result[0])
         assert result[1:] == ["-u", "SLACK_BOT_TOKEN", *argv]
         assert cleanup is None
         mock_detect.assert_not_called()
@@ -246,7 +249,8 @@ class TestPassthroughTierComparison:
         with patch("kiro_crew.sel.sel", side_effect=OSError("SEL down")):
             with caplog.at_level(logging.WARNING, logger="kiro_crew.sandbox"):
                 result, cleanup = wrap_argv(argv, mode="strict")
-        assert result[0] in sandbox_mod._ENV_BINARY_CANDIDATES
+        assert result[0] == sandbox_mod.trusted_env_binary()
+        assert os.path.isabs(result[0])
         assert result[1:] == ["-u", "X", *argv]
         assert cleanup is None
         assert any("downgrade" in r.message for r in caplog.records)

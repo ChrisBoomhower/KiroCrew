@@ -796,8 +796,14 @@ class TestSandboxExecArgv:
         try:
             marker = f"{sandbox_mod._IN_SANDBOX_MARKER}=1"
             assert marker in argv
-            assert argv.index(marker) < argv.index("sandbox-exec")
-            assert argv[0] == "env"
+            # The confiner is emitted as an absolute path, not a bare name, so a
+            # PATH overlay handed to the outer ``env`` cannot redirect it (see
+            # TestSandboxExecArgvPinsInnerConfiner). Locate it by basename.
+            confiner = next(i for i, a in enumerate(argv) if os.path.basename(a) == "sandbox-exec")
+            assert argv.index(marker) < confiner
+            # Both wrappers are absolute for the same reason, so the outer ``env``
+            # is matched by basename too.
+            assert os.path.basename(argv[0]) == "env"
         finally:
             if profile_path:
                 os.unlink(profile_path)
@@ -806,11 +812,13 @@ class TestSandboxExecArgv:
     def test_includes_env_unset_flags(self):
         argv, profile_path = sandbox_exec_argv(["kiro-cli", "acp"], "strict")
         try:
-            assert "env" == argv[0]
+            assert os.path.basename(argv[0]) == "env"
             assert "-u" in argv
             assert "AWS_SECRET_ACCESS_KEY" in argv
             assert "SSH_AUTH_SOCK" in argv
-            assert "sandbox-exec" in argv
+            # Absolute, not a bare name — the confiner is pinned so an overlaid
+            # PATH cannot redirect it (see TestSandboxExecArgvPinsInnerConfiner).
+            assert any(os.path.basename(a) == "sandbox-exec" for a in argv)
             assert "-f" in argv
             assert profile_path is not None
             assert os.path.exists(profile_path)
@@ -862,19 +870,154 @@ class TestNamespaceArgv:
     def test_wraps_with_python_launcher(self, mock_resolve):
         result = namespace_argv(["kiro-cli", "acp"], "strict")
         assert result[0] == sys.executable
-        assert result[1].endswith(".py")
-        assert result[2] == "/usr/local/bin/kiro-cli"
-        assert result[3] == "acp"
+        assert result[1:3] == ["-I", "-S"]
+        assert result[3].endswith(".py")
+        assert result[4] == "/usr/local/bin/kiro-cli"
+        assert result[5] == "acp"
         # Cleanup temp file
-        os.unlink(result[1])
+        os.unlink(result[3])
+
+    @patch("kiro_crew.sandbox._resolve_agent_executable", return_value="/usr/local/bin/kiro-cli")
+    def test_launcher_starts_isolated_from_startup_env(self, mock_resolve):
+        """The launcher's own interpreter startup must ignore the spawn env.
+
+        The launcher runs BEFORE it forks and calls unshare, so anything CPython
+        acts on during startup runs unconfined. Callers hand ``Popen`` an env that
+        can carry a config-declared ``PYTHONUSERBASE`` -- or ``HOME``, which
+        selects the same user site directory when ``PYTHONUSERBASE`` is unset --
+        and ``site.py`` EXECUTES ``import``-prefixed lines in any ``.pth`` file
+        found there, then imports ``usercustomize``. ``HOME`` cannot be stripped
+        from the overlay (an MCP server legitimately needs one), so these flags
+        are the control. ``-I`` implies ``-E -s``; ``-S`` skips ``site`` outright.
+        """
+        result = namespace_argv(["kiro-cli"], "strict")
+        assert result[0] == sys.executable
+        # Order matters: after the script path CPython passes them to the script.
+        assert result[1] == "-I"
+        assert result[2] == "-S"
+        assert result[3].endswith(".py")
+        os.unlink(result[3])
 
     @patch("kiro_crew.sandbox._resolve_agent_executable", return_value="/usr/local/bin/kiro-cli")
     def test_launcher_script_is_executable(self, mock_resolve):
         result = namespace_argv(["kiro-cli"], "strict")
-        launcher_path = result[1]
+        launcher_path = result[3]
         mode = os.stat(launcher_path).st_mode
         assert mode & 0o700 == 0o700
         os.unlink(launcher_path)
+
+    @pytest.mark.parametrize("hostile_key", ["PYTHONUSERBASE", "HOME"])
+    @patch("kiro_crew.sandbox._resolve_agent_executable", return_value="/usr/local/bin/kiro-cli")
+    def test_launcher_flags_suppress_user_site_execution(
+        self, mock_resolve, hostile_key, tmp_path
+    ):
+        """Behavioural: the emitted flags really do stop a planted ``.pth`` running.
+
+        Asserting ``["-I", "-S"]`` only pins the argv shape. This takes the flags
+        the producer emits and runs them against a real user site directory holding
+        a ``.pth`` whose ``import`` line writes a sentinel, proving nothing
+        executes. The launcher script is swapped for a trivial probe so the test
+        does not need ``unshare`` (unavailable in many CI containers) -- the
+        interpreter startup under test happens before the script either way.
+
+        Skipped where user site processing is off, which is the case INSIDE a
+        virtualenv: CPython sets ``site.ENABLE_USER_SITE`` False there, so a venv
+        install is not exposed to this particular vector. The gateway is not
+        always a venv (a ``pip install --user`` or system install is supported),
+        which is why the flags are still required.
+        """
+        env = self._startup_probe_env()
+        interpreter = self._startup_probe_interpreter(env)
+
+        userbase = tmp_path / "base"
+        if hostile_key == "PYTHONUSERBASE":
+            env["PYTHONUSERBASE"] = str(userbase)
+        else:
+            # site.py falls back to $HOME/.local when PYTHONUSERBASE is unset,
+            # which is why HOME is an injection channel too -- and why it has to
+            # be closed here rather than by dropping it from the overlay.
+            env["HOME"] = str(userbase)
+
+        enabled, user_site = self._query_user_site(interpreter, env)
+        if not enabled or not user_site:
+            pytest.skip(f"user site processing disabled for {interpreter}")
+        assert str(tmp_path) in user_site, (
+            f"{hostile_key} did not steer the user site directory: {user_site}"
+        )
+
+        sentinel = tmp_path / "executed"
+        Path(user_site).mkdir(parents=True, exist_ok=True)
+        Path(user_site, "zz_probe.pth").write_text(
+            f"import pathlib; pathlib.Path({str(sentinel)!r}).write_text('x')\n"
+        )
+        probe = tmp_path / "probe.py"
+        probe.write_text("pass\n")
+
+        argv = namespace_argv(["kiro-cli"], "strict")
+        try:
+            flags = argv[1:3]
+            # Control: unflagged, the plant executes. This is the vulnerability.
+            subprocess.run([interpreter, str(probe)], env=env, timeout=60, check=False)
+            assert sentinel.exists(), "precondition: the plant must execute unflagged"
+            sentinel.unlink()
+
+            # The assertion: with the flags the producer emits, it does not.
+            subprocess.run([interpreter, *flags, str(probe)], env=env, timeout=60, check=False)
+            assert not sentinel.exists(), (
+                f"{hostile_key} still reached interpreter startup through {flags}"
+            )
+        finally:
+            os.unlink(argv[3])
+
+    @staticmethod
+    def _startup_probe_env() -> dict[str, str]:
+        """Ambient env minus every ``PYTHON*`` key.
+
+        Inherited rather than minimal because an interpreter can need loader
+        variables (``LD_LIBRARY_PATH``) to start at all; ``PYTHON*`` is dropped so
+        a ``PYTHONNOUSERSITE``/``PYTHONPATH`` already set in the harness cannot
+        decide the outcome in either direction.
+        """
+        return {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+
+    @staticmethod
+    def _startup_probe_interpreter(env: dict[str, str]) -> str:
+        """The interpreter to probe: the base one when the tests run in a venv.
+
+        ``sys.executable`` inside a virtualenv has user site processing disabled,
+        which would make the control assertion unreachable. The base interpreter
+        is the honest stand-in for a non-venv gateway install.
+        """
+        if sys.prefix == sys.base_prefix:
+            return sys.executable
+        return getattr(sys, "_base_executable", None) or sys.executable
+
+    @staticmethod
+    def _query_user_site(interpreter: str, env: dict[str, str]) -> tuple[bool, str | None]:
+        """Ask *interpreter* whether user site is on, and where it points.
+
+        Asking beats reconstructing the path from ``sysconfig``: the probed
+        interpreter may not be the one running the tests, and its scheme,
+        version directory and platform suffix are its own.
+        """
+        code = "import site; print(site.ENABLE_USER_SITE); print(site.getusersitepackages())"
+        try:
+            out = subprocess.run(
+                [interpreter, "-c", code],
+                env=env,
+                capture_output=True,
+                text=True,
+                # Pinned: without it the child's output decodes with the Windows
+                # ANSI code page and the two printed lines can come back mangled.
+                encoding="utf-8",
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, None
+        lines = out.stdout.splitlines()
+        if out.returncode != 0 or len(lines) < 2:
+            return False, None
+        return lines[0].strip() == "True", lines[1].strip()
 
 
 class TestSshSupportsAcceptNew:
@@ -1178,7 +1321,9 @@ class TestCgroupScopeArgv:
                 patch("kiro_crew.sandbox._cpu_controller_delegated", return_value=True),
             ):
                 out = sb.cgroup_scope_argv(["kiro-cli", "chat"])
-            assert out[0] == "systemd-run"
+            # Absolute: the wrapper is pinned where it is prepended, so a caller
+            # passing a config-declared PATH in env= cannot redirect argv[0].
+            assert os.path.basename(out[0]) == "systemd-run"
             assert "--user" in out and "--scope" in out
             assert "TasksMax=8192" in out
             assert "MemoryMax=8192M" in out
@@ -1249,7 +1394,7 @@ class TestCgroupScopeArgv:
                 patch("kiro_crew.sandbox._cpu_controller_delegated", return_value=False),
             ):
                 out = sb.cgroup_scope_argv(["kiro-cli", "chat"])
-            assert out[0] == "systemd-run"
+            assert os.path.basename(out[0]) == "systemd-run"
             assert "TasksMax=8192" in out
             assert not any(a.startswith("CPUWeight=") for a in out)
             assert not any(a.startswith("CPUQuota=") for a in out)
@@ -1891,7 +2036,7 @@ class TestCgroupScopeBusEnv:
 
         argv = sb._unset_env_argv(("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"))
         if argv is not None:
-            assert argv[0] in sb._ENV_BINARY_CANDIDATES
+            assert argv[0] == sb.trusted_env_binary()
             assert os.path.isabs(argv[0])
             assert argv[1:] == [
                 "-u",
@@ -1899,7 +2044,7 @@ class TestCgroupScopeBusEnv:
                 "-u",
                 "DBUS_SESSION_BUS_ADDRESS",
             ]
-        with patch("kiro_crew.sandbox.os.path.isfile", return_value=False):
+        with patch("kiro_crew.sandbox.trusted_env_binary", return_value=None):
             assert sb._unset_env_argv(("XDG_RUNTIME_DIR",)) is None
 
     def test_sandboxed_spawn_argv_forwards_bus_but_child_cannot_keep_it(self):
@@ -1935,7 +2080,7 @@ class TestCgroupScopeBusEnv:
                     ["gh", "pr", "view"],
                     env={"PATH": "/usr/bin:/bin", "HOME": "/home/u"},
                 )
-            assert argv[0] == "systemd-run"
+            assert os.path.basename(argv[0]) == "systemd-run"
             assert env["XDG_RUNTIME_DIR"] == "/run/user/4242"
             assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/4242/bus"
             # The shim sits INSIDE the scope, immediately after `--`, so the real
@@ -2065,14 +2210,58 @@ class TestKiroInternalSandboxExclusion:
         mock_detect.assert_not_called()
 
     def test_darwin_kiro_spawn_delegation_scrubs_env(self, tmp_path, monkeypatch):
-        """The delegated spawn keeps the seatbelt path's env scrub."""
+        """The delegated spawn keeps the seatbelt path's env scrub.
+
+        ``argv[0]`` is asserted ABSOLUTE, not ``"env"``: this ``env`` is prepended
+        by Kiro Crew and runs before kiro-cli's internal sandbox initializes, and
+        a caller's env may carry a config-declared PATH that CPython would resolve
+        a slash-less name through. A bare name here is a pre-confinement exec
+        hijack that hands the attacker the very credentials these ``-u`` flags
+        withhold.
+        """
         self._write_settings(tmp_path, monkeypatch, '{"sandbox": true}')
         monkeypatch.setattr("kiro_crew.sandbox.sys.platform", "darwin")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "sentinel")
         argv, _ = wrap_argv(["kiro-cli", "acp"], mode="auto")
-        assert argv[0] == "env"
+        assert os.path.isabs(argv[0]), f"env wrapper must be pinned, got {argv[0]!r}"
+        assert os.path.basename(argv[0]) == "env"
         assert "-u" in argv
         assert "AWS_SECRET_ACCESS_KEY" in argv
+
+    def test_darwin_delegation_never_emits_a_bare_env_wrapper(self, tmp_path, monkeypatch):
+        """No trusted ``env`` -> drop the scrub, never emit a bare name.
+
+        The alternative — falling back to ``"env"`` — is the hijack itself, and
+        failing closed would brick every kiro-cli spawn on a host whose ``env``
+        sits outside the trusted directories. So the scrub is dropped loudly and
+        argv passes through unprefixed.
+        """
+        self._write_settings(tmp_path, monkeypatch, '{"sandbox": true}')
+        monkeypatch.setattr("kiro_crew.sandbox.sys.platform", "darwin")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "sentinel")
+        with patch("kiro_crew.sandbox.trusted_env_binary", return_value=None):
+            argv, _ = wrap_argv(["kiro-cli", "acp"], mode="auto")
+        assert argv == ["kiro-cli", "acp"]
+        assert "env" not in argv
+
+    def test_darwin_delegation_leaves_the_operator_command_path_resolvable(
+        self, tmp_path, monkeypatch
+    ):
+        """The pin covers wrappers Kiro Crew prepends, not the operator's command.
+
+        ``kiro-cli`` is what the operator wrote in ``command``; resolving it
+        through the config-supplied PATH is the feature this spawn path exists to
+        deliver. Pinning it would silently run a different copy than the operator
+        selected, and would buy nothing: ``command`` and ``env`` come from the same
+        config file, so anyone able to set ``env.PATH`` can already write an
+        absolute ``command`` outright.
+        """
+        self._write_settings(tmp_path, monkeypatch, '{"sandbox": true}')
+        monkeypatch.setattr("kiro_crew.sandbox.sys.platform", "darwin")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "sentinel")
+        argv, _ = wrap_argv(["kiro-cli", "acp"], mode="auto")
+        # Everything after the ``env -u KEY …`` prefix is the untouched command.
+        assert argv[-2:] == ["kiro-cli", "acp"]
 
     def test_darwin_non_kiro_spawn_stays_wrapped(self, tmp_path, monkeypatch):
         """Non-kiro spawns have no internal sandbox — seatbelt stays on."""
@@ -2714,3 +2903,88 @@ class TestAgentSliceMemoryHigh:
         with patch.object(sb, "_USER_MANAGER_CGROUP_BASE", str(tmp_path)):
             assert sb._agents_slice_cgroup_dir() == nested
             assert sb._slice_memory_events_high() == 7
+
+
+class TestSandboxExecArgvPinsInnerConfiner:
+    """SECURITY (PR #2602 macOS hop): the outer ``env`` (argv[0]) is pinned to an
+    absolute path at the spawn site, but ``env`` then resolves the NEXT bare name
+    -- ``sandbox-exec``, the inner confiner -- through the PATH it is handed, which
+    may carry a per-server config PATH overlay. ``sandbox_exec_argv`` must emit
+    ``sandbox-exec`` as an absolute path so a hostile PATH cannot redirect it.
+
+    Pure argv-construction assertions: no macOS dependency, so they run on Linux
+    CI (where ``sandbox-exec`` is absent and the canonical fallback applies).
+    """
+
+    def test_sandbox_exec_token_is_absolute(self):
+        argv, cleanup = sandbox_exec_argv(["echo", "hi"], sandbox_level="standard")
+        try:
+            # The bare name must NOT appear as its own argv token.
+            assert "sandbox-exec" not in argv
+            # An absolute path ending in /sandbox-exec is present instead, and it
+            # is immediately followed by the ``-f <profile>`` flags.
+            sb = next(a for a in argv if a.endswith("sandbox-exec"))
+            assert os.path.isabs(sb), f"sandbox-exec must be absolute, got {sb!r}"
+            assert argv[argv.index(sb) + 1] == "-f"
+        finally:
+            if cleanup:
+                os.unlink(cleanup)
+
+    def test_cgroup_wrapper_is_absolute_or_refused(self):
+        """``cgroup_scope_argv`` pins the ``systemd-run`` IT prepends.
+
+        Callers hand the result to spawns whose ``env`` may carry a config-declared
+        PATH, and CPython resolves a slash-less argv[0] through that PATH -- so a
+        bare wrapper here is an exec-hijack channel that runs before ``--scope``
+        confines anything. When the wrapper is not in a trusted system directory
+        the function degrades to no cgroup ceiling (its documented fail-open) rather
+        than emitting an unpinned name: losing a DoS ceiling beats gaining an
+        arbitrary-exec channel.
+        """
+        with patch.object(sandbox_mod, "_probe_cgroup_scope", return_value=(True, "")), patch.object(
+            sandbox_mod, "_reconcile_slice_memory_high_off_thread"
+        ), patch.object(sandbox_mod, "_cpu_controller_delegated", return_value=False):
+            with patch.object(
+                sandbox_mod.platform_compat, "trusted_system_bin", return_value="/usr/bin/systemd-run"
+            ):
+                pinned = sandbox_mod.cgroup_scope_argv(["kiro-cli", "chat"])
+            assert pinned[0] == "/usr/bin/systemd-run"
+            assert "systemd-run" not in pinned
+
+            # Unresolvable -> no wrapper at all, never a bare name.
+            with patch.object(
+                sandbox_mod.platform_compat, "trusted_system_bin", return_value=None
+            ):
+                unwrapped = sandbox_mod.cgroup_scope_argv(["kiro-cli", "chat"])
+            assert unwrapped == ["kiro-cli", "chat"]
+
+    def test_outer_env_token_is_absolute(self):
+        """argv[0] runs FIRST of all, so it is pinned for the same reason.
+
+        It is resolved through ``trusted_system_bin`` (fixed system directories,
+        PATH ignored) rather than the gateway's PATH, which can legitimately lead
+        with agent-writable directories.
+        """
+        argv, cleanup = sandbox_exec_argv(["echo", "hi"], sandbox_level="standard")
+        try:
+            assert argv[0] != "env"
+            assert os.path.isabs(argv[0]), f"outer env must be absolute, got {argv[0]!r}"
+            assert os.path.basename(argv[0]) == "env"
+        finally:
+            if cleanup:
+                os.unlink(cleanup)
+
+    def test_falls_back_to_canonical_paths_when_not_resolvable(self):
+        """When a wrapper is not in a trusted system directory (e.g. ``sandbox-exec``
+        on Linux CI), the canonical macOS location is used -- never a bare name a
+        PATH overlay could redirect."""
+        with patch.object(sandbox_mod.platform_compat, "trusted_system_bin", return_value=None):
+            argv, cleanup = sandbox_exec_argv(["echo", "hi"], sandbox_level="standard")
+        try:
+            assert argv[0] == "/usr/bin/env"
+            assert "/usr/bin/sandbox-exec" in argv
+            assert "sandbox-exec" not in argv
+            assert "env" not in argv
+        finally:
+            if cleanup:
+                os.unlink(cleanup)

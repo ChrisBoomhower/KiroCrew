@@ -872,12 +872,35 @@ def mcp_search_path(env_path: str) -> str:
 # * ``LD_*`` / ``DYLD_*`` are dynamic-loader channels honoured by every
 #   ELF/Mach-O binary in the spawn chain, the sandbox wrapper included.
 # * ``PYTHON*`` matters because Kiro Crew's Linux sandbox launcher IS a Python
-#   process: ``sandbox._python_launcher_argv`` returns
-#   ``[sys.executable, <generated script>, *argv]`` (sandbox.py), and that
-#   interpreter starts with the env we hand ``Popen``. A declared
+#   process: ``sandbox.namespace_argv`` returns
+#   ``[sys.executable, "-I", "-S", <generated script>, *argv]`` (sandbox.py), and
+#   that interpreter starts with the env we hand ``Popen``. A declared
 #   ``PYTHONPATH`` carrying ``sitecustomize.py`` — or a shadowing ``os.py`` —
 #   is imported at interpreter startup, i.e. before ``unshare`` and before the
-#   target is exec'd. ``PYTHONSTARTUP``/``PYTHONHOME`` are the same channel.
+#   target is exec'd. ``PYTHONSTARTUP``/``PYTHONHOME`` are the same channel, and
+#   so is ``PYTHONUSERBASE``: it selects the user site directory, from which
+#   ``site.py`` EXECUTES ``import``-prefixed lines in any ``.pth`` file and
+#   imports ``usercustomize``.
+#
+# Matched on the whole ``PYTHON`` prefix rather than an enumeration of the keys
+# known to be dangerous today. The enumeration was tried first and lost: it
+# listed ``PYTHONPATH``/``PYTHONHOME``/``PYTHONSTARTUP`` and silently admitted
+# ``PYTHONUSERBASE``, which reaches the same interpreter-startup code execution
+# by a different door. ``update_provider._INJECTABLE_LOADER_VARS`` — the other
+# spelling of this policy in the tree — already denies ``PYTHONUSERBASE``,
+# ``PYTHONEXECUTABLE`` and ``PYTHONWARNINGS``, so the prefix brings the two into
+# agreement instead of leaving a weaker list to be rediscovered.
+#
+# The prefix also catches ``PYTHONNOUSERSITE``, which is a HARDENING flag rather
+# than an injection channel. Dropping it is accepted: a spec cannot use it to
+# protect a launcher that is already ``-I -S``, and forwarding one member of the
+# family for being benign is how the enumeration got it wrong the first time.
+#
+# NOT denied, deliberately: ``HOME``. It reaches the same user-site machinery
+# (``site.py`` falls back to ``$HOME/.local`` when ``PYTHONUSERBASE`` is unset),
+# but an MCP server legitimately needs a ``HOME`` and refusing one would break
+# working configurations to buy nothing — the launcher's ``-I -S`` closes that
+# vector at the interpreter instead, and closes it for every key at once.
 #
 # Prefix-matched, case-insensitively (Windows env is case-insensitive).
 #
@@ -893,9 +916,7 @@ def mcp_search_path(env_path: str) -> str:
 _SPEC_ENV_DENIED_PREFIXES: tuple[str, ...] = (
     "LD_",
     "DYLD_",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
+    "PYTHON",
 )
 
 

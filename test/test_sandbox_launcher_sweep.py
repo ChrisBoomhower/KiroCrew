@@ -59,6 +59,21 @@ def _isolated_legacy_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return empty
 
 
+def _launcher_path(argv: list[str]) -> str:
+    """The generated launcher script inside a ``namespace_argv`` result.
+
+    Located by suffix rather than by index: the shape is
+    ``[python, *interpreter_flags, launcher_path, *real_argv]``, and those flags
+    are a security control that may be added to (``-I -S`` isolate the launcher's
+    OWN interpreter startup, which happens before it forks and unshares).
+    Indexing silently retargets onto a flag whenever that set changes.
+    """
+    for entry in argv[1:]:
+        if entry.endswith(".py"):
+            return entry
+    raise AssertionError(f"no launcher script in {argv!r}")
+
+
 class TestNamespaceArgvPlacement:
     """namespace_argv() launcher lands in ~/.kirocrew/run/ with PID."""
 
@@ -67,15 +82,15 @@ class TestNamespaceArgvPlacement:
         run_dir = fake_home / ".kirocrew" / "run"
         result = namespace_argv(["kiro-cli", "--version"])
 
-        # Result should be [python, launcher_path, *real_argv]
+        # Result is [python, *interpreter_flags, launcher_path, *real_argv]
         assert len(result) >= 2
-        launcher = result[1]
+        launcher = _launcher_path(result)
         assert launcher.startswith(str(run_dir)), f"launcher {launcher} not under {run_dir}"
 
     @patch("kiro_crew.sandbox.detect_backend", return_value="namespace")
     def test_launcher_has_pid_in_name(self, _mock_detect, fake_home: Path):
         result = namespace_argv(["kiro-cli", "--version"])
-        launcher = Path(result[1])
+        launcher = Path(_launcher_path(result))
         # Filename pattern: kirocrew_sandbox_{pid}_{random}.py
         assert launcher.name.startswith(f"kirocrew_sandbox_{os.getpid()}_")
         assert launcher.suffix == ".py"
@@ -83,9 +98,32 @@ class TestNamespaceArgvPlacement:
     @patch("kiro_crew.sandbox.detect_backend", return_value="namespace")
     def test_launcher_is_executable(self, _mock_detect, fake_home: Path):
         result = namespace_argv(["kiro-cli", "--version"])
-        launcher = result[1]
+        launcher = _launcher_path(result)
         stat = os.stat(launcher)
         assert stat.st_mode & 0o700 == 0o700
+
+    @patch("kiro_crew.sandbox.detect_backend", return_value="namespace")
+    def test_wrap_argv_returns_the_script_not_a_flag_as_cleanup(
+        self, _mock_detect, fake_home: Path
+    ):
+        """Regression: the cleanup handle must be the script, not an argv flag.
+
+        ``wrap_argv`` hands the caller a path to unlink. It used to derive that
+        from a hardcoded ``wrapped[1]``, so adding an interpreter flag returned
+        ``"-I"`` instead — the caller's unlink then failed and the real launcher
+        script leaked into the run directory on every spawn.
+        """
+        from kiro_crew.sandbox import wrap_argv
+
+        wrapped, cleanup = wrap_argv(["kiro-cli", "--version"], mode="standard")
+        try:
+            assert cleanup == _launcher_path(wrapped)
+            assert cleanup.endswith(".py")
+            assert not cleanup.startswith("-")
+            assert os.path.exists(cleanup), "cleanup handle must name a real file"
+        finally:
+            if cleanup and os.path.exists(cleanup):
+                os.unlink(cleanup)
 
 
 class TestRunDirMode:

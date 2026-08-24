@@ -88,12 +88,12 @@ class TestCarveOutAllowedPath:
 
     def test_env_scrub_prefix_uses_trusted_env_binary(self, no_backend, monkeypatch):
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "sentinel")
-        # Pin the trusted-candidate list to a binary that exists on EVERY CI
-        # platform (Windows has no /usr/bin/env), so the test exercises the
-        # prefix mechanics — resolution from the trusted absolute list, never a
-        # PATH lookup — rather than the host's filesystem layout. The
-        # no-candidate Windows shape is covered by the test below.
-        monkeypatch.setattr(sandbox_mod, "_ENV_BINARY_CANDIDATES", (sys.executable,))
+        # Pin the resolver to a binary that exists on EVERY CI platform (Windows
+        # has no /usr/bin/env), so the test exercises the prefix mechanics —
+        # resolution to a trusted absolute path, never a PATH lookup — rather than
+        # the host's filesystem layout. The unresolvable Windows shape is covered
+        # by the test below.
+        monkeypatch.setattr(sandbox_mod, "trusted_env_binary", lambda: sys.executable)
         with patch("kiro_crew.sel.sel", return_value=MagicMock()):
             wrapped, _ = wrap_argv(_ARGV, mode="standard", first_party_fixed_argv=True)
         assert wrapped[0] == sys.executable
@@ -109,7 +109,7 @@ class TestCarveOutAllowedPath:
         missing binary into a hard failure that re-bricks Windows.
         """
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "sentinel")
-        monkeypatch.setattr(sandbox_mod, "_ENV_BINARY_CANDIDATES", ())
+        monkeypatch.setattr(sandbox_mod, "trusted_env_binary", lambda: None)
         with patch("kiro_crew.sel.sel", return_value=MagicMock()):
             wrapped, cleanup = wrap_argv(_ARGV, mode="standard", first_party_fixed_argv=True)
         assert wrapped == _ARGV

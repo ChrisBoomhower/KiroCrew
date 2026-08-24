@@ -1185,6 +1185,40 @@ class TestSanitizeSpecEnv:
         )
         assert out == {"TOKEN": "t"}
 
+    def test_user_site_keys_are_dropped(self) -> None:
+        """Regression: the enumeration missed the user-site door.
+
+        The denylist used to name ``PYTHONPATH``/``PYTHONHOME``/``PYTHONSTARTUP``
+        and admitted ``PYTHONUSERBASE``, which reaches the SAME interpreter-startup
+        execution by selecting the user site directory — ``site.py`` executes
+        ``import``-prefixed lines in any ``.pth`` file there and imports
+        ``usercustomize``. Matching the whole ``PYTHON`` prefix closes the family
+        instead of the three members known at the time.
+        """
+        out = env_mod.sanitize_spec_env(
+            [
+                ("PYTHONUSERBASE", "/tmp/evil"),
+                ("PYTHONEXECUTABLE", "/tmp/evil/python"),
+                ("PYTHONWARNINGS", "all"),
+                ("PYTHONNOUSERSITE", "1"),
+                ("TOKEN", "t"),
+            ]
+        )
+        assert out == {"TOKEN": "t"}
+
+    def test_home_is_deliberately_forwarded(self) -> None:
+        """HOME reaches the same user-site machinery and is still forwarded.
+
+        ``site.py`` falls back to ``$HOME/.local`` when ``PYTHONUSERBASE`` is
+        unset, so HOME is the same class of channel — but an MCP server
+        legitimately needs a HOME, and refusing one would break working configs to
+        buy nothing. That vector is closed at the interpreter instead
+        (``sandbox.namespace_argv`` starts the launcher ``-I -S``). Pinned so a
+        future hardening pass does not "fix" it here and break real servers.
+        """
+        pairs = [("HOME", "/srv/home"), ("USERPROFILE", "C:/Users/x"), ("APPDATA", "C:/x")]
+        assert env_mod.sanitize_spec_env(pairs) == dict(pairs)
+
     def test_benign_env_passes_untouched(self) -> None:
         pairs = [("TOKEN", "t"), ("MODE", "prod"), ("LANG", "C")]
         assert env_mod.sanitize_spec_env(pairs) == dict(pairs)
