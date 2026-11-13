@@ -801,7 +801,12 @@ def _url_payload_command(n: int) -> str:
 #: rebuild's budget for every caller and is reused for a second on the event loop, so
 #: no gate scans ``apps/`` on its own thread. A miss refuses, and refuses later callers
 #: at once while that listing is still in flight. Re-measured.
-_PACKAGE_LINE_BUDGET = 35_901
+#: Raised by 13, from 35,901, to 35,914, for the three ``pipe-to-shell`` rows ending the
+#: shell's name on a word boundary, so ``| sha256sum`` no longer reads as ``| sh``: the
+#: comment that says why, and the legacy alias that keeps a governance pin in each row's
+#: prior spelling resolving. A false positive left; every pipe into a shell still matches.
+#: Re-measured.
+_PACKAGE_LINE_BUDGET = 35_914
 
 #: Ceiling on any ONE file in the package. This is what the bound is really for --
 #: a package total says nothing about a single file growing back into a second
